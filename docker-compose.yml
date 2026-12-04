@@ -1,0 +1,50 @@
+# Local stack: pipeline (one-shot), API, dashboard, Postgres + pgvector, Redis, MLflow.
+#   docker compose run --rm pipeline run --firms 300
+#   docker compose up api dashboard
+services:
+  pipeline:
+    build: { context: ., dockerfile: infra/docker/Dockerfile, target: pipeline }
+    volumes: [redline-data:/data]
+    environment:
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      SEC_USER_AGENT: ${SEC_USER_AGENT:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+    depends_on: [mlflow]
+    profiles: [jobs]
+
+  api:
+    build: { context: ., dockerfile: infra/docker/Dockerfile, target: api }
+    ports: ["8000:8000"]
+    volumes: [redline-data:/data]
+    environment:
+      REDLINE_API_KEYS: ${REDLINE_API_KEYS:-dev-key}
+      REDIS_URL: redis://redis:6379/0
+    depends_on: [redis]
+
+  dashboard:
+    build: { context: ., dockerfile: infra/docker/Dockerfile, target: dashboard }
+    ports: ["8501:8501"]
+    volumes: [redline-data:/data]
+
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment: { POSTGRES_USER: redline, POSTGRES_PASSWORD: redline, POSTGRES_DB: redline }
+    ports: ["5432:5432"]
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+      - ./infra/sql/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+
+  redis:
+    image: redis:7-alpine
+    ports: ["6379:6379"]
+
+  mlflow:
+    image: ghcr.io/mlflow/mlflow:v2.14.1
+    command: mlflow server --host 0.0.0.0 --backend-store-uri sqlite:////mlflow/mlflow.db --artifacts-destination /mlflow/artifacts
+    ports: ["5000:5000"]
+    volumes: [mlflow-data:/mlflow]
+
+volumes:
+  redline-data:
+  pg-data:
+  mlflow-data:
