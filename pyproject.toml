@@ -45,7 +45,7 @@ nlp = [
 # Orchestration, experiment tracking, cache, warehouse
 ops = ["prefect>=3.0", "mlflow>=2.14", "redis>=5.0", "psycopg[binary]>=3.1", "pgvector>=0.3"]
 dashboard = ["streamlit>=1.36", "plotly>=5.22"]
-dev = ["pytest>=8", "pytest-cov>=5", "ruff>=0.5", "mypy>=1.10", "locust>=2.29", "pandas-stubs"]
+dev = ["pytest>=8", "pytest-cov>=5", "ruff>=0.5", "mypy>=1.10", "locust>=2.29"]  # no pandas-stubs: too strict for numeric pandas code
 
 [project.scripts]
 redline = "redline.cli:main"
