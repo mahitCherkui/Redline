@@ -1,0 +1,33 @@
+name: deploy
+
+# Deploy on merge to main. Disabled until the AWS role and ECR repository exist
+# (set repository variable DEPLOY_ENABLED=true and secret AWS_DEPLOY_ROLE_ARN).
+on:
+  push:
+    branches: [main]
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  deploy:
+    if: vars.DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: us-east-1
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+      - name: Build and push images
+        run: |
+          for target in pipeline api dashboard; do
+            tag="${{ steps.ecr.outputs.registry }}/redline:${target}-${GITHUB_SHA::7}"
+            docker build -f infra/docker/Dockerfile --target "$target" -t "$tag" .
+            docker push "$tag"
+          done
+      - name: Roll the API service
+        run: aws ecs update-service --cluster redline --service redline-api --force-new-deployment
