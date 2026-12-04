@@ -1,0 +1,21 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+dist/
+build/
+*.egg-info/
+
+# Generated data lake, caches, run logs (rebuild with `redline run`)
+/data/
+/mlruns/
+.env
+
+# Terraform state
+infra/terraform/.terraform/
+infra/terraform/*.tfstate*
+/reports/
