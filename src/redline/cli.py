@@ -173,8 +173,66 @@ def cmd_ingest_edgar(a: argparse.Namespace) -> None:
         idx = idx[idx["cik"].isin(a.ciks)]
     print(f"{len(idx)} filings in index; downloading to {s.raw_dir}")
     res = asyncio.run(client.download(idx, s.raw_dir))
-    idx.merge(res, on="accession").to_parquet(s.lake / "edgar_downloads.parquet", index=False)
-    print("done. Next: build filings_index with acceptance times + load CRSP/factors (see docs/real-data.md)")
+    new = idx.merge(res, on="accession")
+    out = s.lake / "edgar_downloads.parquet"
+    if out.exists():  # repeated runs (more years, more firms) add to the list instead of replacing it
+        import pandas as pd
+
+        new = pd.concat([pd.read_parquet(out), new], ignore_index=True).drop_duplicates("accession", keep="last")
+    new.to_parquet(out, index=False)
+    print(f"done: {len(new)} filings downloaded in total. Next: `redline load-real` (see docs/real-data.md)")
+
+
+def cmd_load_real(a: argparse.Namespace) -> None:
+    import pandas as pd
+
+    from redline.ingest import realdata as rd
+    from redline.storage import Lake
+    from redline.validation.schemas import FilingsIndexSchema
+
+    s = get_settings()
+    lake = Lake(s.lake)
+    downloads_path = Path(a.downloads) if a.downloads else s.lake / "edgar_downloads.parquet"
+    if not downloads_path.exists():
+        sys.exit(f"{downloads_path} not found: run `redline ingest-edgar` first")
+    if bool(a.crsp_dsf) == bool(a.prices):
+        sys.exit("give either --crsp-dsf/--crsp-link (WRDS) or --prices/--tickers (free proxy), not both")
+
+    idx, filers = rd.build_filings_index(pd.read_parquet(downloads_path), s.raw_dir)
+    if a.forms:
+        idx = idx[idx["form"].isin(a.forms)].reset_index(drop=True)
+    FilingsIndexSchema.validate(idx)
+    print(f"filings_index: {len(idx)} filings from {idx['cik'].nunique()} firms, "
+          f"FY{idx['fiscal_year'].min()}-{idx['fiscal_year'].max()}")
+
+    if a.crsp_dsf:
+        if not a.crsp_link:
+            sys.exit("--crsp-link is required with --crsp-dsf")
+        delist_path = Path(a.crsp_delist) if a.crsp_delist else None
+        daily, em = rd.load_crsp(Path(a.crsp_dsf), delist_path, Path(a.crsp_link))
+        delist = rd.read_delistings(delist_path)
+        returns_source = "crsp"
+    else:
+        if not a.tickers:
+            sys.exit("--tickers (SEC company_tickers.json) is required with --prices")
+        daily, em = rd.load_free_prices(Path(a.prices), rd.load_company_tickers(Path(a.tickers)))
+        delist = None
+        returns_source = "free_prices"
+    factors = rd.load_french(Path(a.ff5), Path(a.mom))
+    firms = rd.build_firms(filers, em, daily, delist)
+
+    covered = idx["cik"].isin(em["cik"]).mean() if len(idx) else 0.0
+    print(f"returns: {daily['permno'].nunique()} securities, {len(daily):,} daily rows ({returns_source}); "
+          f"{covered:.0%} of filings have an identity link")
+    print(f"factors: {factors['date'].min().date()} to {factors['date'].max().date()}")
+    if covered < 0.5:
+        print("warning: under half the filings map to a return series; check the link table / tickers file")
+
+    for name, df in (("filings_index", idx), ("entity_map", em), ("firms", firms),
+                     ("daily_returns", daily), ("factors_daily", factors)):
+        lake.write(name, df)
+    (s.lake / "source.json").write_text(json.dumps({"source": "edgar", "returns_source": returns_source}))
+    print("lake ready. Next: redline run --source edgar --teacher claude")
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -236,6 +294,18 @@ def main(argv: list[str] | None = None) -> None:
     e.add_argument("--forms", nargs="+", default=["10-K", "10-Q"])
     e.add_argument("--ciks", nargs="*", type=int)
     e.set_defaults(func=cmd_ingest_edgar)
+
+    lr = sub.add_parser("load-real", help="turn EDGAR downloads + returns + factors into lake tables")
+    lr.add_argument("--ff5", required=True, help="Ken French daily FF5 (2x3) CSV or .zip")
+    lr.add_argument("--mom", required=True, help="Ken French daily momentum CSV or .zip")
+    lr.add_argument("--crsp-dsf", help="WRDS export of crsp.dsf (PERMNO, date, RET, PRC, SHROUT)")
+    lr.add_argument("--crsp-delist", help="WRDS export of crsp.dsedelist (PERMNO, DLSTDT, DLRET)")
+    lr.add_argument("--crsp-link", help="CIK-PERMNO link (cik, permno, linkdt, linkenddt)")
+    lr.add_argument("--prices", help="free proxy: daily prices CSV (date, ticker, adj_close, volume|shares_outstanding|mcap)")
+    lr.add_argument("--tickers", help="free proxy: SEC company_tickers.json")
+    lr.add_argument("--downloads", help="defaults to data/lake/edgar_downloads.parquet")
+    lr.add_argument("--forms", nargs="*", default=["10-K"], help="forms to keep (default 10-K)")
+    lr.set_defaults(func=cmd_load_real)
 
     a = ap.parse_args(argv)
     _log(a.verbose)

@@ -10,9 +10,11 @@ import asyncio
 import io
 import logging
 import random
+import re
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass
+from html import escape as html_escape
 from pathlib import Path
 
 import httpx
@@ -140,3 +142,67 @@ def parse_acceptance_datetime(submission_header: str) -> pd.Timestamp | None:
         return None
     return pd.to_datetime(submission_header[i + len(marker): i + len(marker) + 14],
                           format="%Y%m%d%H%M%S")
+
+
+_HEADER_FIELDS = {
+    "accession": r"ACCESSION NUMBER:\s*(\S+)",
+    "form": r"CONFORMED SUBMISSION TYPE:\s*(\S+)",
+    "period": r"CONFORMED PERIOD OF REPORT:\s*(\d{8})",
+    "company": r"COMPANY CONFORMED NAME:\s*(.+)",
+    "cik": r"CENTRAL INDEX KEY:\s*(\d+)",
+    "sic": r"STANDARD INDUSTRIAL CLASSIFICATION:.*?\[(\d{4})\]",
+    "fye": r"FISCAL YEAR END:\s*(\d{4})",
+}
+
+
+def parse_submission_header(text: str) -> dict:
+    """Fields from the <SEC-HEADER> of a full .txt submission (the first filer's company data).
+
+    Returns accession, form, period_end, accepted_at, company, cik, sic, fye_month; missing
+    fields are None. `accepted_at` is Eastern time, as EDGAR reports it.
+    """
+    end = text.find("</SEC-HEADER>")
+    header = text[: end if end > 0 else 20000]
+    out: dict = {}
+    for key, pat in _HEADER_FIELDS.items():
+        m = re.search(pat, header)
+        out[key] = m.group(1).strip() if m else None
+    out["cik"] = int(out["cik"]) if out["cik"] else None
+    out["sic"] = int(out["sic"]) if out["sic"] else None
+    out["fye_month"] = int(out.pop("fye")[:2]) if out.get("fye") else None
+    period = out.pop("period")
+    out["period_end"] = pd.to_datetime(period, format="%Y%m%d") if period else None
+    out["accepted_at"] = parse_acceptance_datetime(header)
+    return out
+
+
+_DOC_RE = re.compile(r"<DOCUMENT>(.*?)</DOCUMENT>", re.S | re.I)
+
+
+def extract_primary_document(text: str, form: str) -> str | None:
+    """HTML of the main document (e.g. the 10-K itself, not exhibits) from a .txt submission.
+
+    Picks the first <DOCUMENT> whose <TYPE> equals the form; falls back to the first document.
+    Returns None when the submission holds no documents (e.g. a header-only file).
+    """
+    docs = _DOC_RE.findall(text)
+    if not docs:
+        return None
+    chosen = docs[0]
+    for d in docs:
+        m = re.search(r"<TYPE>\s*([^\s<]+)", d, re.I)
+        if m and m.group(1).upper() == form.upper():
+            chosen = d
+            break
+    m = re.search(r"<TEXT>(.*?)(?:</TEXT>|\Z)", chosen, re.S | re.I)
+    body = m.group(1) if m else chosen
+    # Inline XBRL documents are wrapped in <XBRL>; plain-text filings (pre-2001) have no HTML.
+    body = re.sub(r"</?XBRL>", "", body, flags=re.I).strip()
+    if "<html" not in body[:5000].lower() and "<p" not in body[:5000].lower():
+        body = "".join(f"<p>{html_escape(par.strip())}</p>" for par in re.split(r"\n\s*\n", body) if par.strip())
+    return body
+
+
+def fiscal_year_of(period_end: pd.Timestamp) -> int:
+    """Compustat convention: a fiscal year ending January-May belongs to the prior year."""
+    return period_end.year if period_end.month >= 6 else period_end.year - 1
