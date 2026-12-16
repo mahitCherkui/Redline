@@ -32,28 +32,13 @@ Tick these off in order. The first block takes about five minutes and needs no a
 - [ ] `cp .env.example .env`; set `SEC_USER_AGENT="Your Name you@example.com"`
 - [ ] Teacher credentials: `ant auth login`, or set `ANTHROPIC_API_KEY` in `.env`
 - [ ] WRDS access for CRSP (through a university or employer), or accept a documented proxy
-- [ ] Follow [real-data.md](real-data.md) steps 2–6
+- [ ] Follow [real-data.md](real-data.md) steps 2–7 (free-price mode works before WRDS arrives)
 - [ ] Hand-label the gold set; get a second labeler for kappa
 - [ ] Rerun `redline tailor`: the `[synthetic: …]` markers should be gone
 
 ## E. Publish
 
-- [ ] Run `scripts/commit_in_steps.sh` to create the commit history (see below)
-- [ ] Create an empty GitHub repository, then `git remote add origin <url>` and `git push -u origin main`
+- [ ] Create a GitHub repository and push (`git remote add origin <url>`, then `git push -u origin main`)
 - [ ] Check the Actions tab: `ci` should be green
 - [ ] Pin the repository on your profile; put the one-line research question and your headline (real) result in the description
 - [ ] Optional: record a 3-minute screen capture of the demo script and link it from the README
-
-### Committing
-
-You asked to commit everything yourself, as a history of small commits rather than one large one. `scripts/commit_in_steps.sh` stages the project in about 40 logical steps (packaging, then each module with its tests, then infra, docs and examples) and commits each with a descriptive message.
-
-```bash
-bash scripts/commit_in_steps.sh --dry-run
-```
-
-```bash
-bash scripts/commit_in_steps.sh
-```
-
-The first command prints the plan without touching git. The second creates the commits on your current branch with your own git identity. It refuses to run if anything is already staged, and it never pushes.

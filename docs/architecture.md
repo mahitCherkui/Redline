@@ -85,6 +85,6 @@ Per filing: similarity (cosine, Jaccard, edit ratio, changed share), per-class s
 ## Known gaps
 
 - **S3 sync.** `infra/terraform/main.tf` passes `REDLINE_LAKE_BUCKET` to the containers, but the pipeline reads and writes a local `data/` directory and there is no sync wrapper yet. Before deploying, add `aws s3 sync` at the start and end of the scheduled task, or point `REDLINE_DATA_DIR` at a mounted volume.
-- **Real-data glue.** `redline ingest-edgar` downloads filings, but building `filings_index` with acceptance times and loading CRSP and factors into the lake are manual steps (see [real-data.md](real-data.md)).
+- **Real-data parsing is tested on EDGAR-format fixtures, not yet on a large real sample.** `redline load-real` builds the lake from EDGAR submissions, CRSP or free prices, and Ken French files; filer HTML varies, so check the parse step's data-quality issues on the first real run (see [real-data.md](real-data.md)).
 - **Dashboard.** Streamlit only. The plan's Next.js front end is not built.
 - **LightGBM on macOS** needs `brew install libomp`. Without it the challenger silently uses scikit-learn's `HistGradientBoostingRegressor`.

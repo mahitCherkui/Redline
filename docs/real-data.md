@@ -1,100 +1,138 @@
 # Running Redline on real data
 
-The default run is synthetic. To get numbers you can put on a resume you need three inputs: filings from EDGAR (free), daily returns with delisting returns (CRSP via WRDS, usually through a university), and factor returns (Ken French's library, free). The teacher LLM is optional but recommended.
+The default run is synthetic. A real run needs four inputs:
 
-Until you've done this, every number `redline tailor` prints is marked `[synthetic: x]`.
+| Input | Source | Cost |
+|---|---|---|
+| 10-K filings | SEC EDGAR | free |
+| Daily stock returns and identity | **CRSP via WRDS** (best), or **free prices** (a documented proxy) | WRDS through a university; free otherwise |
+| Factor returns | Ken French data library | free |
+| Labels for training | Claude (the teacher LLM) | roughly $5–30 for a few hundred firms |
 
-## 1. Credentials and identification
+Then `redline load-real` turns them into the tables the pipeline reads, and `redline run --source edgar` does the rest.
+
+## 1. Credentials
 
 ```bash
 cp .env.example .env
 ```
 
-- `SEC_USER_AGENT`: your name and a contact email, e.g. `Jane Doe jane@example.com`. The SEC requires it and blocks clients that omit it. Redline refuses to start an EDGAR download without it. Stay at or under 10 requests per second (`SEC_MAX_RPS`).
-- Teacher LLM: sign in with `ant auth login` (a browser sign-in to your Claude Console account, no key stored in files), or set `ANTHROPIC_API_KEY` in `.env`. If Claude Code warns that its own `/login` is expiring, run `/login` there first, so the session doesn't switch to the Console sign-in and bill your Console organization for the conversation.
+- `SEC_USER_AGENT`: your name and a contact email, e.g. `Jane Doe jane@example.com`. The SEC requires it; Redline refuses to download without it and stays at or under 10 requests per second.
+- Claude: sign in with `ant auth login` (browser sign-in, no key in files), or set `ANTHROPIC_API_KEY` in `.env`. If Claude Code warns that its own `/login` is expiring, run `/login` there first, so the session doesn't switch to the Console sign-in and bill your Console organization for the conversation.
 
 ## 2. Filings from EDGAR
 
 ```bash
-.venv/bin/redline ingest-edgar --start 2015 --end 2024 --forms 10-K 10-Q
+.venv/bin/redline ingest-edgar --start 2013 --end 2024 --forms 10-K --ciks 320193 789019 1018724
 ```
 
-This downloads the quarterly master indexes and then each filing, idempotently (a rerun skips files already on disk), into `data/raw/`, and writes `data/lake/edgar_downloads.parquet`. Pass `--ciks` to start with a few hundred firms; the full universe is around 200k filings and takes many hours at 10 requests per second.
+This downloads the quarterly indexes, then each filing's full `.txt` submission into `data/lake/raw/`, and records them in `data/lake/edgar_downloads.parquet`. Reruns skip files already on disk and add to the list, so you can grow the sample in batches. Start with a few hundred firms (look up CIKs at https://www.sec.gov/cgi-bin/browse-edgar); the whole of EDGAR is far too many for a first run.
 
-Then build `filings_index` with the **acceptance timestamp**, not the filing date. It's in each filing's header (`<ACCEPTANCE-DATETIME>`); `ingest/edgar.py::parse_acceptance_datetime` extracts it. Required columns:
+## 3a. Returns: CRSP via WRDS (preferred)
 
-| column | type | note |
+Export three CSVs from WRDS:
+
+| File | WRDS table | Columns |
 |---|---|---|
-| `cik` | int | |
-| `accession` | str | unique |
-| `form` | str | `10-K` or `10-Q` (amendments are excluded by default) |
-| `fiscal_year` | int | from the period of report |
-| `period_end` | datetime | |
-| `accepted_at` | datetime | Eastern time; after 16:00 means the filing is effective the next trading day |
-| `path` | str | the local HTML file |
+| `dsf.csv` | `crsp.dsf` | `PERMNO, date, RET, PRC, SHROUT` |
+| `dsedelist.csv` | `crsp.dsedelist` | `PERMNO, DLSTDT, DLRET` |
+| `link.csv` | CIK–PERMNO link | `cik, permno, linkdt, linkenddt` (+ optional `ticker`, `comnam`) |
 
-Write it with `Lake(settings.lake).write("filings_index", df)`.
+For the link, join `crsp.ccmxpf_lnkhist` (gvkey→permno, with `linkdt`/`linkenddt`) to `comp.company` (gvkey→cik). An open-ended `linkenddt` (`E` or blank) means still valid. Restrict all three exports to your firms and date range to keep them small.
 
-## 3. Returns and identity (CRSP via WRDS)
+Delisted firms stay in, with their delisting return placed on their last trading day. That is how survivorship bias is avoided.
 
-Export from WRDS:
-- `crsp.dsf`: `permno, date, ret, prc, shrout`
-- `crsp.dsedelist`: `permno, dlstdt, dlret`
-- `crsp.ccmxpf_lnkhist`, or the CIK link in `crsp.stocknames`: `cik, permno, linkdt, linkenddt`, plus ticker and name
+## 3b. Returns: free prices (until WRDS comes through)
 
-Map them to the lake:
+You need two files:
 
-| lake table | columns | how |
-|---|---|---|
-| `market/daily_returns` | `permno, date, ret, mcap, dlret` | `reference/market.py::load_crsp_daily` expects `PERMNO, date, RET, DLRET, PRC, SHROUT` and computes `mcap = abs(PRC) * SHROUT / 1000`; merge `dsedelist` onto `dsf` by permno and date first so `DLRET` lands on the delisting date |
-| `reference/entity_map` | `cik, permno, ticker, name, valid_from, valid_to` | one row per link range; open-ended ranges get a far-future `valid_to` |
-| `reference/firms` | `cik, permno, ticker, name, sector, fye_month, book_to_market, delisted_on` | sector from SIC; B/M from Compustat (`ceq`) if you have it, otherwise leave it NaN and drop it from `CONTROLS` |
+- **SEC's ticker list:** download https://www.sec.gov/files/company_tickers.json (same User-Agent rule as EDGAR).
+- **Daily prices:** a CSV with `date, ticker, adj_close` and one of `volume`, `shares_outstanding` or `mcap`. One way, with the `yfinance` package:
 
-Do **not** drop delisted firms. Survivorship bias is one of the plan's named pitfalls, and `examples/data/queries.sql` query 4 checks for it.
+  ```python
+  import yfinance as yf
+  tickers = ["AAPL", "MSFT", "AMZN"]  # the firms you downloaded filings for
+  df = yf.download(tickers, start="2013-01-01", auto_adjust=False, group_by="column")
+  long = df[["Adj Close", "Volume"]].stack(level=1).reset_index()
+  long.columns = ["date", "ticker", "adj_close", "volume"]
+  long.to_csv("prices.csv", index=False)
+  ```
 
-No WRDS access? A free proxy (for example a vendor's adjusted closes) lets the pipeline run, but you lose delisting returns. Say so wherever you report results.
+**What you give up in free mode, stated in every report and role pack it produces:**
+- **No delisting returns.** Bankruptcies and buyouts lose their final return.
+- **Current tickers only.** Firms that were delisted or renamed have no price series and drop out, which is survivorship bias that likely flatters the results.
+- **Size may be a dollar-volume proxy.** That happens unless you supply shares or market cap.
+- **The PERMNO column holds the CIK.** There's no CRSP identifier in this mode.
+
+Treat these results as a dry run of the real thing, and switch to CRSP before quoting numbers.
 
 ## 4. Factors (Ken French data library)
 
-Download the daily *Fama/French 5 Factors (2x3)* and *Momentum Factor* CSVs. `reference/market.py::parse_french_csv` reads them (the values are in percent). Join on date and write `market/factors_daily` with `date, mkt_rf, smb, hml, rmw, cma, umd, rf`.
+From https://mba.tuck.dartmouth.edu/pages/faculty/ken.french/data_library.html download the **daily** versions of:
+- *Fama/French 5 Factors (2x3)*
+- *Momentum Factor (Mom)*
 
-## 5. Gold set (hand labels)
+The `.zip` files work as downloaded.
 
-The classifier is only as credible as its evaluation set.
+## 5. Load everything
+
+With CRSP:
 
 ```bash
-.venv/bin/redline run --source edgar --teacher claude --steps parse diff classify
+.venv/bin/redline load-real --ff5 F-F_Research_Data_5_Factors_2x3_daily_CSV.zip --mom F-F_Momentum_Factor_daily_CSV.zip --crsp-dsf dsf.csv --crsp-delist dsedelist.csv --crsp-link link.csv
 ```
 
-The export stratifies by the model's predicted class, so it needs one classify pass first. Those teacher labels are cached and reused by the full run; the classifier evaluation is skipped (with a warning) until the gold set exists.
+With free prices:
+
+```bash
+.venv/bin/redline load-real --ff5 F-F_Research_Data_5_Factors_2x3_daily_CSV.zip --mom F-F_Momentum_Factor_daily_CSV.zip --prices prices.csv --tickers company_tickers.json
+```
+
+The command:
+- Reads each submission's SEC header for the **acceptance timestamp** (the point-in-time key), form, period, company name, SIC code and fiscal-year end.
+- Saves the main 10-K document (not the exhibits) as HTML.
+- Assigns fiscal years. Years ending in January–May count as the prior year (the Compustat convention).
+- Drops amendments, and keeps the first filing per firm and fiscal year.
+- Writes `filings_index`, `entity_map`, `firms` (sector from SIC), `daily_returns` and `factors_daily`.
+- Prints coverage: how many filings link to a return series. Under 50% usually means the link table or ticker file doesn't match your firms.
+
+Book-to-market needs Compustat, so it is left out. Research drops that control and the report says so.
+
+## 6. First classify pass, then the gold set
+
+```bash
+.venv/bin/redline run --source edgar --teacher claude --steps ingest parse diff classify
+```
+
+The classifier evaluation is skipped (with a warning) until a gold set exists. Teacher labels are cached, so this pass is not wasted.
 
 ```bash
 .venv/bin/redline gold export --n 500
 ```
 
-Label `eval/gold/to_label.csv` by following [eval/labeling_guidelines.md](../eval/labeling_guidelines.md), save it as `eval/gold/labeled.csv`, then:
+Label `eval/gold/to_label.csv` following [eval/labeling_guidelines.md](../eval/labeling_guidelines.md), save it as `eval/gold/labeled.csv`, then:
 
 ```bash
 .venv/bin/redline gold import
 ```
 
-That validates and freezes `eval/gold/gold.parquet`. Have a second person (or yourself a week later, blind) label 150 of the rows to report Cohen's kappa. Never edit the gold set after you have looked at model results; if it must change, version it and say so.
+Have a second person (or yourself a week later, blind) label 150 of the rows for Cohen's kappa. Never edit the gold set after you've seen model results.
 
-## 6. Run
+## 7. Full run
 
 ```bash
-.venv/bin/redline run --source edgar --teacher claude --steps parse diff classify features research score monitor report
+.venv/bin/redline run --source edgar --teacher claude --force
 ```
 
-`ingest` is skipped for the EDGAR source because steps 2–4 fill the lake. Expect the classify step to cost roughly $6 per 1,000 paragraphs sent to the teacher at list price; with routing that is about 10% of changed paragraphs. The label cache means you pay for each paragraph once.
+Results land in `reports/report.md` and `reports/metrics.json`. Teacher cost is roughly $6 per 1,000 paragraphs sent to Claude at list price. With routing that is about 10% of changed paragraphs, and each paragraph is paid for once.
 
-## 7. What to expect, and how to report it
+## 8. What to expect
 
-- Real filings are noisier than the synthetic ones: expect lower macro-F1, lower kappa, and a weaker (possibly absent) signal. *Lazy Prices* reports its effect mostly in small and illiquid stocks, so costs matter.
-- Report the ablation as it comes out. "Change type adds nothing beyond similarity once costs are included" is a legitimate, interview-worthy finding.
-- Rerun `redline tailor` afterwards: once `reports/metrics.json` says `"source": "edgar"`, the `[synthetic: …]` markers disappear.
+- Real filings are noisier than the synthetic ones: expect lower classifier scores and a weaker, possibly absent, signal. *Lazy Prices* finds its effect mostly in small, illiquid stocks, so costs matter.
+- Report the ablation as it comes out. "Change type adds nothing beyond similarity after costs" is a legitimate finding.
+- Real-HTML parsing varies by filer. After `load-real` and the parse step, check `pipeline.data_quality_issues` in `reports/metrics.json` for filings that produced no sections, and spot-check a few with `redline sql "SELECT section, COUNT(*) FROM paragraphs GROUP BY 1"`.
 
 ## Known gaps
 
-- There is no one-command EDGAR → `filings_index` builder yet; step 2's table is a short script you write against `parse_master_index` and `parse_acceptance_datetime`.
+- Pre-2001 filings are plain text; they are converted to paragraphs, but section detection is less reliable on them.
 - The S3 sync for cloud runs is not implemented (see [architecture.md](architecture.md#known-gaps)).

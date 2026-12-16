@@ -1,150 +1,211 @@
 # Redline
 
-LLM-powered SEC filing change detection and alpha research platform: paragraph-level 10-K/10-Q diffing, a distilled transformer classifier, factor-neutral backtesting, and a live scoring pipeline.
+[![ci](https://github.com/mahitCherkui/Redline/actions/workflows/ci.yml/badge.svg)](https://github.com/mahitCherkui/Redline/actions/workflows/ci.yml)
 
-**Research question.** Does classifying the *type* of year-over-year language change in a filing (new risk, new litigation, weaker outlook…) predict risk-adjusted returns beyond the raw text-similarity signal from *Lazy Prices* (Cohen, Malloy & Nguyen)?
+Redline finds what changed in a company's annual report (SEC 10-K) since last year, uses an LLM to classify each change (a new risk, a lawsuit, a weaker outlook, a going-concern warning…), and tests whether those changes predict the stock's returns.
 
-> **Status, stated plainly.** Everything below runs end to end today, offline, on a **synthetic** universe (300 generated companies, 3,510 10-K filings, 2012–2023) with a *planted* effect. That proves the machinery works; it is not evidence about markets. Swap in EDGAR + CRSP + the Claude teacher ([docs/real-data.md](docs/real-data.md)) to get real numbers. `redline tailor` renders synthetic numbers as `[synthetic: x]` so they can't end up on a resume by accident.
+**The question it answers:** *Lazy Prices* (Cohen, Malloy & Nguyen, 2020) showed that firms whose filings change a lot tend to underperform. Redline asks whether the **type** of change carries information beyond **how much** changed.
+
+> **Status.** Everything runs end to end today. Out of the box it runs on a synthetic universe (300 generated companies, 2012–2023, with a planted effect) so you can try it in seconds without any accounts. To run it on real SEC filings and stock returns, follow [docs/real-data.md](docs/real-data.md).
 >
-> Research and paper trading only. Do not trade real money on this signal.
+> Research and paper trading only. Nothing here is investment advice, and it never places real trades.
 
-## Quick start
-
-```bash
-make setup
-```
-
-```bash
-.venv/bin/redline run
-```
-
-That runs the whole DAG (about 30 seconds on a laptop) and writes `reports/report.md` and `reports/metrics.json`. Then:
-
-```bash
-.venv/bin/redline tailor --role data-scientist --level senior
-```
-
-```bash
-.venv/bin/redline serve
-```
-
-```bash
-.venv/bin/streamlit run dashboard/app.py
-```
-
-The first prints a resume, demo and interview pack for that role and level, built from your run's numbers. The second starts the API (docs at http://127.0.0.1:8000/docs, key `dev-key`). The third opens the dashboard (needs `pip install -e ".[dashboard]"`).
-
-## Pick your discipline
-
-The same system tells a different story for each job. Each guide says what to lead with, what to cut, and how the framing changes from junior to staff.
-
-| Discipline | Guide | Roles covered | Worked examples |
-|---|---|---|---|
-| Data | [docs/roles/data.md](docs/roles/data.md) | data analyst, data scientist, analytics engineer, data engineer, quant researcher | [examples/data/](examples/data/): SQL, data model, decision memo |
-| AI / ML | [docs/roles/ai-ml.md](docs/roles/ai-ml.md) | ML engineer, applied scientist, LLM engineer, MLOps | [examples/ml/](examples/ml/): eval readout, model card |
-| Software | [docs/roles/swe.md](docs/roles/swe.md) | backend, platform/SRE, full-stack | [examples/swe/](examples/swe/): design doc, runbook, API session |
-
-Ready-made packs for 14 role and level combinations are in [examples/role-packs/](examples/role-packs/). All 48 (12 roles × 4 levels) from your own run: `make packs` (writes `reports/packs/`).
-
-## Architecture
+## How it works
 
 ```mermaid
 flowchart LR
-  subgraph Ingest
-    A[EDGAR async client<br/>10 req/s, backoff] --> B[Parse HTML/iXBRL<br/>Items 1A, 3, 7]
-    R[CRSP daily + delisting<br/>Ken French FF5+UMD] --> L
-    E[CIK to PERMNO<br/>validity ranges] --> L
-  end
-  B --> L[(Parquet lake<br/>DuckDB views)]
-  L --> D[Diff: Hungarian alignment<br/>+ MinHash boilerplate]
-  D --> C{Student classifier<br/>calibrated}
-  C -- low confidence --> T[Teacher LLM<br/>structured output, cached]
-  C --> F[Filing features<br/>point-in-time]
+  A[SEC EDGAR filings] --> B[Parse sections<br/>Items 1A, 3, 7]
+  R[Daily returns + factors] --> L
+  B --> L[(Parquet lake<br/>DuckDB SQL)]
+  L --> D[Diff vs last year<br/>paragraph alignment + redlines]
+  D --> C{Fast classifier}
+  C -- unsure --> T[Claude<br/>structured labels, cached]
+  C --> F[Features per filing]
   T --> F
-  F --> Q[Research: ablation, FF6 alpha,<br/>Fama-MacBeth, DSR, costs]
-  F --> S[Score + cvxpy neutral weights]
-  S --> P[(Append-only<br/>paper ledger)]
-  L --> API[FastAPI + hybrid RAG search]
-  P --> API
+  F --> Q[Backtest: factor alpha,<br/>costs, overfitting checks]
+  F --> S[Daily scores +<br/>paper portfolio]
+  L --> API[REST API + search]
+  S --> API
   API --> UI[Dashboard]
-  M[Monitoring: drift, freshness,<br/>validation alerts] -.-> C
 ```
 
-Everything before the classifier replicates the published baseline; the classifier is the new piece; everything after it turns the result into a live, queryable system. Details, including the decisions and what was rejected, are in [docs/architecture.md](docs/architecture.md).
+1. **Collect.** Download 10-K filings from EDGAR (rate-limited, resumable), plus daily stock returns and Fama-French factors.
+2. **Find the changes.** Split each filing into Risk Factors, Legal Proceedings and MD&A, match every paragraph to its counterpart from last year, and mark it as added, deleted or edited, with a word-level redline:
+   > We [-expect continued growth-] {+no longer expect growth+} in bookings…
+3. **Label them.** Classify each changed paragraph into one of 8 types with a 1–5 severity. Claude labels a training set with structured outputs; a small, fast classifier learns from those labels and handles everything, sending only the cases it's unsure about back to Claude (about 10% of the cost of labeling everything with the LLM).
+4. **Test whether it matters.** Turn the labels into a score per company and backtest it without lookahead or survivorship bias, after trading costs, against the text-similarity baseline.
+5. **Serve it.** A daily pipeline scores companies, records a paper portfolio that can't be rewritten, and monitors itself; results are available through an API, a dashboard and SQL.
 
-## What the synthetic run shows
+## Features
 
-From `reports/report.md` on the default run. **Synthetic, planted effect: proof the pipeline works, not a finding.**
+**Data**
+- Async EDGAR client: 10 requests/second limit, retries with backoff, resumable downloads
+- `load-real` turns EDGAR submissions, CRSP (or free prices) and Ken French factors into clean tables
+- Point-in-time design: every record is keyed on the SEC acceptance timestamp; filings accepted after 4 pm count from the next trading day
+- Delisted companies and their final returns are kept (no survivorship bias)
+- Parquet data lake with DuckDB views, so every table can be queried with SQL
+- Schema validation and data-quality checks before every write
 
-| Area | Metric | Value |
-|---|---|---|
-| Scale | Filings / firms / years | 3,510 / 300 / 2012–2023 |
-| Scale | Changed paragraphs (boilerplate flagged) | 4,637 (263) |
-| Classifier | Macro-F1 on 500-paragraph gold set: keyword → emb+LR → student → teacher → routed | 0.66 → 0.89 → 0.95 → 0.91 → 0.97 |
-| Classifier | Cohen's kappa (second labeling pass, n=150) | 0.91 |
-| Efficiency | Routed to teacher; est. cost per filing routed vs teacher-only | 9.5%; $0.0008 vs $0.0082 |
-| Efficiency | Student throughput (CPU) | ~7,400 paragraphs/s |
-| Signal | FF5+UMD alpha, bps/month (t): similarity only / +LLM / LLM only / GBM challenger | 107 (2.7) / 64 (2.0) / 96 (4.1) / 0 (0.0) |
-| Portfolio | Deflated Sharpe probability across 9 variants | 0.30 |
-| Portfolio | Optimized sector- and size-neutral, net of costs | Sharpe −0.13 |
-| System | API p50 / p95 at ~360 req/s (one worker, localhost) | 15 ms / 41 ms |
-| System | Tests, line coverage, pipeline runtime | 34 passing, 82%, ~30 s |
+**Change detection**
+- Paragraph alignment with the Hungarian algorithm on text embeddings
+- Word-level redlines for edited paragraphs
+- Cross-company boilerplate detection (MinHash LSH), so changes every filer made at once are ignored
 
-Mixed results are reported as they came out. On this data the combined model did *not* beat the similarity baseline, the LLM-only features did, the gradient-boosted challenger failed out of sample, and the neutral optimized book lost money after costs. That is the point of having an ablation, a DSR and net-of-cost numbers.
+**Classification**
+- 8-class taxonomy with severity, frozen and versioned
+- Claude teacher with structured outputs, a versioned prompt, prompt caching and a label cache keyed by paragraph hash
+- Distilled classifier (about 7,000 paragraphs/second on a CPU) with calibration and confidence routing
+- Hand-labeled evaluation set held out by hash, inter-annotator agreement, and a comparison ladder from keyword rules up to the LLM
+- Optional transformer / LoRA training path for GPUs
 
-## How the plan's pitfalls are handled
+**Research**
+- Purged, embargoed walk-forward validation
+- Three-way comparison: similarity only, similarity + labels, labels only
+- Fama-French 5-factor + momentum alpha with Newey-West errors, Fama-MacBeth regressions, event studies by change type
+- Size-dependent transaction costs, robustness splits, and a Deflated Sharpe Ratio for the number of variants tried
+- Dollar-, sector- and size-neutral portfolio optimizer (cvxpy)
 
-| Pitfall | Where it is handled |
-|---|---|
-| Lookahead | Every record keyed on EDGAR acceptance time; after-16:00 filings start next trading day (`reference/entity.py`); `merge_asof` backward; SQL check in `examples/data/queries.sql` |
-| Survivorship | Delisted firms kept with delisting returns; CIK→PERMNO ranges (`reference/`) |
-| Label leakage | Gold set drawn first, excluded by hash; `assert_no_leakage` fails the run (`classify/gold.py`) |
-| Overlapping windows | Purged + embargoed walk-forward (`research/walkforward.py`) |
-| Data snooping | Frozen taxonomy and prompt versions; nested hyperparameter selection; every variant counted in the Deflated Sharpe |
-| Ignoring costs | Size-dependent cost model; gross and net reported side by side |
-| Polish before results | Report and ablation are generated by the pipeline itself |
+**Running it**
+- One-command pipeline that skips steps whose inputs and code haven't changed
+- Append-only paper-trading ledger that refuses backdated writes
+- Monitoring: classifier drift, confidence drops, missing filings, data-quality alerts (optional webhook)
+- Run tracking and a model registry that promotes a new model only if it's at least as good
+- FastAPI service: API keys, rate limiting, caching, pagination, hybrid keyword + semantic search, and question answering with citations
+- Streamlit dashboard with side-by-side redlines
+- Docker images, docker compose stack, Terraform for AWS, GitHub Actions CI
 
-## Repository layout
+## Setup
 
+**Requirements:** Python 3.11+ and `make`. Docker is optional.
+
+```bash
+git clone https://github.com/mahitCherkui/Redline.git
 ```
-src/redline/
-  ingest/        EDGAR client, HTML parser, synthetic universe generator
-  reference/     entity map (point in time), CRSP / Ken French loaders
-  validation/    pandera schemas + data-quality checks
-  diff/          similarity baselines, Hungarian alignment, redlines, MinHash boilerplate
-  classify/      teacher (Claude / simulated), student, calibration, routing, gold set, HF/LoRA trainer
-  features/      filing features, point-in-time monthly panel
-  research/      event study, sorts, factor alpha, Fama-MacBeth, walk-forward, DSR, ablation
-  portfolio/     cvxpy optimizer, cost model, append-only paper ledger
-  pipeline/      DAG, Prefect flow, tracking + registry, monitoring, report
-  api/           FastAPI app, rate limiting, cache
-  search/        BM25 + dense hybrid retrieval, reranking, cited answers
-  careers/       role and seniority profiles, `redline tailor`
-dashboard/       Streamlit app
-eval/            labeling guidelines, gold-set workflow
-examples/        data / ml / swe worked examples, role packs, sample run
-infra/           Dockerfile, SQL warehouse schema, Terraform (AWS)
-tests/           unit + integration (tiny synthetic universe), Locust load test
-docs/            architecture, real data, role guides, setup checklist
+
+```bash
+cd Redline && make setup
 ```
+
+`make setup` creates `.venv` and installs the package with its dev, research and LLM extras. On macOS, also run `brew install libomp` to enable LightGBM (without it, a scikit-learn model is used instead).
+
+### Run the demo (no accounts needed)
+
+```bash
+make demo
+```
+
+This runs the whole pipeline on the synthetic universe in about 30 seconds and writes `reports/report.md` and `reports/metrics.json`.
+
+### Start the API
+
+```bash
+make serve
+```
+
+Interactive docs at http://127.0.0.1:8000/docs. Send the header `X-API-Key: dev-key`. For example:
+
+```bash
+curl -s -H "X-API-Key: dev-key" "http://127.0.0.1:8000/search?q=going%20concern&k=3"
+```
+
+### Open the dashboard
+
+```bash
+.venv/bin/pip install -e ".[dashboard]" && make dashboard
+```
+
+### Query the data with SQL
+
+```bash
+.venv/bin/redline sql @examples/data/queries.sql
+```
+
+### Run with Docker
+
+```bash
+docker compose run --rm pipeline run
+```
+
+```bash
+docker compose up api dashboard
+```
+
+### Run on real data
+
+1. `cp .env.example .env` and set `SEC_USER_AGENT="Your Name you@example.com"`.
+2. Sign in to Claude with `ant auth login` (or set `ANTHROPIC_API_KEY` in `.env`).
+3. Download filings, load returns and factors, label a test set, and run. [docs/real-data.md](docs/real-data.md) walks through each step, including a free-data mode for use before you have CRSP access.
 
 ## Commands
 
 | Command | What it does |
 |---|---|
-| `redline run [--firms N] [--steps ...] [--force]` | Run the DAG; unchanged steps are skipped by fingerprint |
-| `redline sql "<query>"` or `redline sql @file.sql` | SQL over the lake |
-| `redline tailor --role R --level L` / `--list` / `--all DIR` | Role packs |
-| `redline serve` / `redline bench-api` | API, and a latency benchmark against it |
-| `redline gold export` / `redline gold import` | Hand-labeling workflow for the real gold set |
-| `redline ingest-edgar --start 2015 --end 2024` | Real EDGAR download (needs `SEC_USER_AGENT`) |
-| `redline promote` | Staging → production for the student if it is at least as good on gold |
-| `make test-report` | Tests with coverage → `reports/tests.json`, which feeds the test count into role packs |
+| `redline run [--source synthetic\|edgar] [--steps …] [--force]` | Run the pipeline; unchanged steps are skipped |
+| `redline ingest-edgar --start Y --end Y [--ciks …]` | Download 10-K filings from EDGAR |
+| `redline load-real --ff5 … --mom … (--crsp-dsf … --crsp-link … \| --prices … --tickers …)` | Load real filings, returns and factors |
+| `redline gold export` / `redline gold import` | Export paragraphs to hand-label; import the labels as the test set |
+| `redline sql "<query>"` or `redline sql @file.sql` | Query any table with SQL |
+| `redline serve` / `redline bench-api` | Start the API / benchmark its latency |
+| `redline promote` | Promote the latest classifier if it's at least as good as production |
 
-## Setup checklist
+Make shortcuts: `make setup`, `make demo`, `make test`, `make lint`, `make serve`, `make dashboard`.
 
-See [docs/setup-checklist.md](docs/setup-checklist.md): local setup, optional extras, real data, and publishing the repo.
+## Example output (synthetic demo)
 
-## License and disclaimer
+From `reports/report.md` after `make demo`. These numbers prove the pipeline works on generated data; they are not findings about real markets.
 
-MIT. Research and educational use. Nothing here is investment advice, and the paper portfolio never places real trades.
+| | |
+|---|---|
+| Scale | 3,510 filings, 300 firms, 4,637 changed paragraphs |
+| Classifier accuracy (macro-F1, held-out set) | keyword rules 0.66 → fast classifier 0.95 → with routing 0.97 |
+| Cost | 9.5% of paragraphs sent to Claude; about $0.0008 per filing |
+| Event study | filings dominated by "weaker outlook" changes: −4.1% over the next 60 trading days |
+| API latency | p50 15 ms, p95 41 ms on one worker |
+
+The full sample report is in [examples/sample-run/report.md](examples/sample-run/report.md).
+
+## Project layout
+
+```
+src/redline/
+  ingest/       EDGAR client, real-data loaders, filing parser, synthetic data generator
+  reference/    company identity over time, returns and factor loaders
+  validation/   table schemas and data-quality checks
+  diff/         paragraph alignment, redlines, boilerplate detection
+  classify/     Claude teacher, fast classifier, calibration, routing, evaluation
+  features/     per-filing features and the monthly research panel
+  research/     backtests, factor models, event studies, overfitting checks
+  portfolio/    optimizer, transaction costs, paper-trading ledger
+  pipeline/     pipeline steps, tracking, model registry, monitoring, report
+  api/          REST API, rate limiting, caching
+  search/       hybrid search and cited answers
+dashboard/      Streamlit app
+eval/           labeling guidelines for the hand-labeled test set
+examples/       sample queries, write-ups and a full sample report
+infra/          Dockerfile, Postgres schema, Terraform
+tests/          unit, integration and load tests
+docs/           architecture, real-data guide, setup checklist
+```
+
+## Testing
+
+```bash
+make test
+```
+
+```bash
+make lint
+```
+
+The integration tests run the entire pipeline on a small generated universe, including the real-data loaders on EDGAR-, WRDS- and Ken French-formatted files, and check the API end to end. CI runs linting, type checks, tests and Docker builds on every push.
+
+## Documentation
+
+- [docs/architecture.md](docs/architecture.md): components, data contracts, design decisions and known gaps
+- [docs/real-data.md](docs/real-data.md): running on EDGAR, CRSP and Ken French data
+- [docs/setup-checklist.md](docs/setup-checklist.md): step-by-step setup
+- [eval/labeling_guidelines.md](eval/labeling_guidelines.md): how to label the test set
+
+## License
+
+MIT.
