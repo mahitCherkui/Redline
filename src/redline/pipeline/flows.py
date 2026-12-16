@@ -182,8 +182,8 @@ class Pipeline:
     # ------------------------------------------------------------------ steps
     def step_ingest(self) -> None:
         if self.cfg.source != "synthetic":
-            raise SystemExit("EDGAR ingestion runs via `redline ingest-edgar` (needs SEC_USER_AGENT, "
-                             "CRSP and factor files); then run the pipeline from `parse`.")
+            self._check_real_lake()
+            return
         spec = UniverseSpec(n_firms=self.cfg.n_firms, start_year=self.cfg.start_year,
                             end_year=self.cfg.end_year, seed=self.cfg.seed)
         u = generate_universe(spec, self.settings.raw_dir)
@@ -197,6 +197,24 @@ class Pipeline:
                                     "filings": int(len(u["filings_index"])),
                                     "years": f"{self.cfg.start_year}-{self.cfg.end_year}",
                                     "daily_return_rows": int(len(u["daily_returns"]))})
+
+    def _check_real_lake(self) -> None:
+        """Real data is loaded by `redline ingest-edgar` + `redline load-real`; here we only check
+        that every input table is present and record what the run is based on."""
+        need = ("filings_index", "entity_map", "firms", "daily_returns", "factors_daily")
+        missing = [n for n in need if not self.lake.exists(n)]
+        if missing:
+            raise SystemExit(f"missing lake tables {missing}: run `redline ingest-edgar` then "
+                             "`redline load-real` (see docs/real-data.md)")
+        src_path = self.settings.lake / "source.json"
+        src = json.loads(src_path.read_text()) if src_path.exists() else {"returns_source": "unknown"}
+        idx = self.lake.read("filings_index")
+        FilingsIndexSchema.validate(idx)
+        self._dq("filings_index", idx, key="accession")
+        self._save_metrics("data", {"source": "edgar", "returns_source": src.get("returns_source", "unknown"),
+                                    "firms": int(idx["cik"].nunique()), "filings": int(len(idx)),
+                                    "years": f"{int(idx['fiscal_year'].min())}-{int(idx['fiscal_year'].max())}",
+                                    "daily_return_rows": int(len(self.lake.read("daily_returns")))})
 
     def step_parse(self) -> None:
         idx = self.lake.read("filings_index")
@@ -247,7 +265,7 @@ class Pipeline:
         self.lake.write("filings", filings)
         para = self.lake.read_partitioned("paragraphs")
         para["fiscal_year"] = para["fiscal_year"].astype(int)
-        first_years = para[para["fiscal_year"] < self.cfg.start_year + 3]
+        first_years = para[para["fiscal_year"] < int(para["fiscal_year"].min()) + 3]
         embedder = get_embedder(self.cfg.embedder).fit(first_years["text"].drop_duplicates().tolist())
         pairs = filings.dropna(subset=["prev_accession"])[["accession", "prev_accession"]]
         t0 = time.time()
@@ -282,8 +300,10 @@ class Pipeline:
             kind = "simulated" if self.cfg.source == "synthetic" else "claude"
         if kind == "claude":
             return ClaudeTeacher(model=self.settings.teacher_model)
-        truth = pd.read_parquet(self.settings.truth_dir / "paragraphs.parquet")
-        return SimulatedTeacher(truth=truth, seed=self.cfg.seed)
+        truth_path = self.settings.truth_dir / "paragraphs.parquet"
+        if not truth_path.exists():
+            raise SystemExit("the simulated teacher needs synthetic ground truth; use --teacher claude on real data")
+        return SimulatedTeacher(truth=pd.read_parquet(truth_path), seed=self.cfg.seed)
 
     def step_classify(self) -> None:
         ch = self.lake.read("changes")

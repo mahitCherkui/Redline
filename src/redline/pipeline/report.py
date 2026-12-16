@@ -38,6 +38,11 @@ def write_report(lake: Lake, metrics: dict, out_dir: Path) -> Path:
         lines += ["> **Synthetic universe.** These numbers come from generated filings with a *planted* "
                   "effect. They show the machinery works end to end; they are not evidence about real "
                   "markets and must not go on a resume as results. Re-run on EDGAR + CRSP for real numbers.", ""]
+    if data.get("returns_source") == "free_prices":
+        lines += ["> **Free-data proxy.** Returns come from **free price data**, not CRSP: no delisting returns, current tickers only (firms that were delisted or renamed are missing), and size may be a dollar-volume proxy. Survivorship bias likely flatters these results; say \"free-data proxy\" wherever you quote them, and re-run on CRSP when you can.", ""]
+    controls = res.get("controls_used")
+    if controls is not None and "book_to_market" not in controls:
+        lines += ["> Book-to-market was unavailable (it needs Compustat), so it is left out of the controls.", ""]
     lines += ["## Scale", "",
               f"- Filings: {data.get('filings')} across {data.get('firms')} firms, fiscal years {data.get('years')}",
               f"- Filing pairs diffed: {metrics.get('diff', {}).get('filing_pairs')}; changed paragraphs: "

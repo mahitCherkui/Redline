@@ -81,7 +81,10 @@ def run_research(panel: pd.DataFrame, factors_m: pd.DataFrame, cfg: WalkForwardC
     costs = costs or CostModel()
     res = ResearchResult()
     feats_all = SIM_FEATURES + LLM_FEATURES
-    pn = rank_normalize(panel, feats_all + ["book_to_market", "momentum", "reversal"])
+    # Controls that are entirely missing (e.g. book-to-market without Compustat) are dropped, not imputed.
+    controls = [c for c in CONTROLS if c in panel.columns and panel[c].notna().any()]
+    res.metrics["controls_used"] = controls
+    pn = rank_normalize(panel, feats_all + [c for c in controls if c != "size"])
 
     # 1. Simple, pre-specified signals (no fitting): Lazy Prices similarity and the prior-weight score
     simple = []
@@ -136,7 +139,7 @@ def run_research(panel: pd.DataFrame, factors_m: pd.DataFrame, cfg: WalkForwardC
     res.tables["ic_decay"] = ic_decay(data, "score")
 
     # 5. Fama-MacBeth with controls
-    fm_cols = ["sim_cosine", "llm_score", "d_llm_score", "size", "book_to_market", "momentum", "reversal"]
+    fm_cols = ["sim_cosine", "llm_score", "d_llm_score", *controls]
     fm = pn.copy()
     fm["size"] = fm.groupby("month")["size"].rank(pct=True) - 0.5
     res.tables["fama_macbeth"] = fama_macbeth(fm, fm_cols).reset_index().rename(columns={"index": "regressor"})

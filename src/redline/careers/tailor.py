@@ -127,6 +127,8 @@ def build_pack(role: str, level: str, metrics: dict, reports_dir: Path | None = 
         md += ["> Numbers below come from the **synthetic** demo run and are shown as `[synthetic: x]`. "
                "Re-run on real EDGAR + CRSP data before using any of them. Placeholders like `[p95_ms]` "
                "mean that measurement has not been run yet.", ""]
+    if metrics.get("data", {}).get("returns_source") == "free_prices":
+        md += ["> **Free-data proxy.** Returns come from **free price data**, not CRSP: no delisting returns, current tickers only (firms that were delisted or renamed are missing), and size may be a dollar-volume proxy. Survivorship bias likely flatters these results; say \"free-data proxy\" wherever you quote them, and re-run on CRSP when you can.", ""]
     md += ["## One-line pitch", "", p.pitch, "",
            "## How to frame it at this level", "", lv["framing"], "",
            "Emphasize: " + "; ".join(lv["emphasize"]) + ".", "",
